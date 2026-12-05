@@ -1,5 +1,6 @@
 import argparse
 import random
+import statistics
 import time
 
 import torch
@@ -126,7 +127,8 @@ def main():
         if device.type == "cuda":
             torch.cuda.synchronize()
         epoch_time = time.perf_counter() - epoch_start
-        epoch_times.append(epoch_time)
+        if epoch > 1:
+            epoch_times.append(epoch_time)
         print(
             f"Epoch {epoch:2d}/{args.epochs} | "
             f"train loss {train_loss:.4f} | "
@@ -141,6 +143,14 @@ def main():
         f"{total_time / args.epochs:.2f}s/epoch avg | "
         f"{len(train_set) * args.epochs / total_time:.1f} images/s"
     )
+    if epoch_times:
+        mean_time = statistics.mean(epoch_times)
+        std_time = statistics.stdev(epoch_times) if len(epoch_times) > 1 else 0.0
+        print(
+            f"Epoch time (excluding first): "
+            f"{mean_time:.2f}s ± {std_time:.2f}s "
+            f"(n={len(epoch_times)})"
+        )
 
     torch.save(model.state_dict(), "stl10_cnn.pt")
     print("Saved model to stl10_cnn.pt")

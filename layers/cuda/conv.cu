@@ -9,7 +9,7 @@
 #define KERNEL_MARGIN 2 * KERNEL_RADIUS
 #define BLOCK_X 16
 #define BLOCK_Y 16
-#define ROWS_PER_THREAD 8 // rows per thread for register memory kernel
+#define ROWS_PER_THREAD 5 // rows per thread for register memory kernel
 
 __device__ void cross_correlation(
 	const float *const input,
