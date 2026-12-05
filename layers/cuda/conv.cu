@@ -6,8 +6,10 @@
 #define KERNEL_WIDTH 3
 #define KERNEL_HEIGHT 3
 #define KERNEL_RADIUS (KERNEL_WIDTH / 2)
+#define KERNEL_MARGIN 2 * KERNEL_RADIUS
 #define BLOCK_X 16
 #define BLOCK_Y 16
+#define ROWS_PER_THREAD 8 // rows per thread for register memory kernel
 
 __device__ void cross_correlation(
 	const float *const input,
@@ -132,7 +134,7 @@ __device__ void conv2d_inline(
 	}
 }
 
-__global__ void conv2d_kernel(
+__global__ void conv2d_kernel_v1(
 	const float *const input,
 	const float *const weights,
 	float *output,
@@ -190,6 +192,70 @@ __global__ void conv2d_kernel(
 	}
 }
 
+__global__ void conv2d_kernel(
+	const float *const input,
+	const float *const weights,
+	float *output,
+	const int C_in,
+	const int H,
+	const int W,
+	const int C_out)
+{
+	const int x = blockDim.x * blockIdx.x + threadIdx.x;
+	const int y0 = (blockIdx.y * blockDim.y + threadIdx.y) * ROWS_PER_THREAD;
+
+	const int nc = blockIdx.z;
+	const int n = nc / C_out;
+	const int c = nc % C_out;
+
+	const int H_out = H - (KERNEL_HEIGHT - 1);
+	const int W_out = W - (KERNEL_WIDTH - 1);
+	if (x >= W_out || y0 >= H_out)
+		return; // no writes for tail threads
+
+	const int feature_map_size = W_out * H_out;
+	const int kernel_size = KERNEL_WIDTH * KERNEL_HEIGHT;
+	const int image_addr = n * C_in * H * W;
+	float *out_nc =
+		output + n * C_out * feature_map_size + c * feature_map_size;
+
+	float acc[ROWS_PER_THREAD] = {};
+
+	for (int k = 0; k < C_in; k++)
+	{
+		const float *const input_nk = input + image_addr + k * W * H;
+		const float *const weight_ck = weights + (c * C_in + k) * kernel_size;
+
+		for (int r = 0; r < ROWS_PER_THREAD + KERNEL_HEIGHT - 1; ++r)
+		{
+			const int iy = y0 + r;
+			float slice[KERNEL_WIDTH];
+			for (int kx = 0; kx < KERNEL_WIDTH; ++kx)
+			{
+				const int ix = x + kx;
+				slice[kx] = (iy < H) ? input_nk[iy * W + ix] : 0.0f;
+			}
+
+			for (int j = 0; j < ROWS_PER_THREAD; ++j)
+			{
+				const int ky = r - j;
+				if (ky >= 0 && ky < KERNEL_HEIGHT)
+				{
+					for (int kx = 0; kx < KERNEL_WIDTH; ++kx)
+						acc[j] += slice[kx] * weight_ck[ky * KERNEL_WIDTH + kx];
+				}
+			}
+		}
+	}
+
+	for (int j = 0; j < ROWS_PER_THREAD; ++j)
+	{
+		const int y = y0 + j;
+		if (y < H_out)
+			out_nc[y * W_out + x] = acc[j];
+	}
+}
+
 torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 {
 	// input is  N, C, H, W
@@ -216,15 +282,15 @@ torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 	int H = input.size(2);
 	int W = input.size(3);
 	int C_out = weight.size(0);
+	const int H_out = H - (KERNEL_HEIGHT - 1);
+	const int W_out = W - (KERNEL_WIDTH - 1);
 
-	torch::Tensor output = torch::zeros(
-		{N, C_out, H - (KERNEL_HEIGHT - 1), W - (KERNEL_WIDTH - 1)},
-		input.options());
+	torch::Tensor output =
+		torch::zeros({N, C_out, H_out, W_out}, input.options());
 
-	const int grid_x =
-		std::ceil(static_cast<double>(W - (KERNEL_WIDTH - 1)) / BLOCK_X);
+	const int grid_x = std::ceil(static_cast<double>(W_out) / BLOCK_X);
 	const int grid_y =
-		std::ceil(static_cast<double>(H - (KERNEL_HEIGHT - 1)) / BLOCK_Y);
+		std::ceil(static_cast<double>(H_out) / BLOCK_Y * ROWS_PER_THREAD);
 	const int grid_z = N * C_out;
 	conv2d_kernel<<<
 		dim3(grid_x, grid_y, grid_z),
