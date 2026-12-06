@@ -9,7 +9,7 @@
 #define KERNEL_MARGIN 2 * KERNEL_RADIUS
 #define BLOCK_X 32
 #define BLOCK_Y 8
-#define ROWS_PER_THREAD 3 // rows per thread for register memory kernel
+#define ROWS_PER_THREAD 8 // rows per thread for register memory kernel
 
 __global__ void conv2d_kernel_v1(
 	const float *const input,
