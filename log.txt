@@ -270,6 +270,8 @@ Conv Shared register version (ROWS_PER_THREAD=3, BLOCK_X=32, BLOCK_Y=8):
     - Epoch time (excluding first): 5.44s ± 0.11s (n=9)
 - Adjustments since last:
     - Fixed bug with grid Y dimension launching too many irrelevant threads
+- Observations:
+    - lots of LSU pipeline usage -> try to reduce load/store instructions
 NCU report: test_outputs/conv_custom_s1_registers_v3.ncu-rep
 
 [123833] python3.14@127.0.0.1

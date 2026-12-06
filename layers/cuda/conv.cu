@@ -70,8 +70,8 @@ __global__ void conv2d_kernel_v1(
 }
 
 __global__ void conv2d_kernel(
-	const float *const input,
-	const float *const weights,
+	const float *const __restrict__ input,
+	const float *const __restrict__ weights,
 	float *output,
 	const int C_in,
 	const int H,
@@ -90,41 +90,43 @@ __global__ void conv2d_kernel(
 	if (x >= W_out || y0 >= H_out)
 		return; // no writes for tail threads
 
-	const int feature_map_size = W_out * H_out;
-	const int kernel_size = KERNEL_WIDTH * KERNEL_HEIGHT;
 	const int image_addr = n * C_in * H * W;
-	float *out_nc =
-		output + n * C_out * feature_map_size + c * feature_map_size;
+	float *out_nc = output + n * C_out * W_out * H_out + c * W_out * H_out;
 
 	float acc[ROWS_PER_THREAD] = {};
 
 	for (int k = 0; k < C_in; k++)
 	{
 		const float *const input_nk = input + image_addr + k * W * H;
-		const float *const weight_ck = weights + (c * C_in + k) * kernel_size;
-
+		const float *const weight_ck =
+			weights + (c * C_in + k) * KERNEL_WIDTH * KERNEL_HEIGHT;
+#pragma unroll
 		for (int r = 0; r < ROWS_PER_THREAD + KERNEL_HEIGHT - 1; ++r)
 		{
 			const int iy = y0 + r;
+			const int ir = iy * W;
 			float slice[KERNEL_WIDTH];
+#pragma unroll
 			for (int kx = 0; kx < KERNEL_WIDTH; ++kx)
 			{
-				const int ix = x + kx;
-				slice[kx] = (iy < H) ? input_nk[iy * W + ix] : 0.0f;
+				// const int ix = x + kx;
+				slice[kx] = (iy < H) ? input_nk[ir + (x + kx)] : 0.0f;
 			}
-
+#pragma unroll
 			for (int j = 0; j < ROWS_PER_THREAD; ++j)
 			{
 				const int ky = r - j;
 				if (ky >= 0 && ky < KERNEL_HEIGHT)
 				{
+					const int row = ky * KERNEL_WIDTH;
+#pragma unroll
 					for (int kx = 0; kx < KERNEL_WIDTH; ++kx)
-						acc[j] += slice[kx] * weight_ck[ky * KERNEL_WIDTH + kx];
+						acc[j] += slice[kx] * weight_ck[row + kx];
 				}
 			}
 		}
 	}
-
+#pragma unroll
 	for (int j = 0; j < ROWS_PER_THREAD; ++j)
 	{
 		const int y = y0 + j;
