@@ -59,12 +59,12 @@ echo "building extension..."
 export PYTHONUNBUFFERED=1
 
 "$NCU" "${torch_kn[@]}" --target-processes application-only \
-	--launch-skip "$torch_skip" --launch-count "$torch_count" --set basic \
+	--launch-skip "$torch_skip" --launch-count "$torch_count" --set full \
 	-o "$OUT/${OP}_torch_s$STAGE" --force-overwrite \
 	"$PY" bench.py "$OP" torch "${shape_args[@]}" "${k_args[@]}" "${torch_extra[@]}"
 
 "$NCU" "${custom_kn[@]}" --target-processes application-only \
-	--launch-skip 5 --launch-count 1 --set basic \
+	--launch-skip 5 --launch-count 1 --set full \
 	-o "$OUT/${OP}_custom_s$STAGE" --force-overwrite \
 	"$PY" bench.py "$OP" custom "${shape_args[@]}" "${k_args[@]}"
 
