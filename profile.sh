@@ -25,18 +25,19 @@ case "$OP" in
 		torch_kn=(-k "${TORCH_KN:-regex:max_pool_forward_nchw}")
 		custom_kn=(-k regex:maxpool_kernel)
 		torch_extra=()
-		# one thread per output pixel, one kernel
-		torch_skip=5 torch_count=1
+		# one thread per output pixel, one kernel; profile warmup 0 so ncu
+		# never replays a launch from the timed loop (which would inflate us/iter)
+		torch_skip=0 torch_count=1
 		;;
 	conv)
 		# cuDNN launches 2 kernels (stage 1: computeOffsets + implicit precomp
 		# GEMM) or 4 (stages 2-3: winograd data/filter/GEMM/output). There is no
-		# single name to filter, so profile exactly one call: one iteration,
-		# skipping the two randn kernels that build the input.
+		# single name to filter, so skip the two randn kernels and capture up to
+		# 4. Keep this inside warmup: ncu profiling a timed launch inflates us/iter.
 		torch_kn=()
 		custom_kn=(-k regex:conv2d_kernel)
-		torch_extra=(--warmup 0 --iters 1)
-		torch_skip=2 torch_count=10
+		torch_extra=()
+		torch_skip=2 torch_count=4
 		;;
 	*)
 		echo "OP must be maxpool or conv" >&2
@@ -64,7 +65,7 @@ export PYTHONUNBUFFERED=1
 	"$PY" bench.py "$OP" torch "${shape_args[@]}" "${k_args[@]}" "${torch_extra[@]}"
 
 "$NCU" "${custom_kn[@]}" --target-processes application-only \
-	--launch-skip 5 --launch-count 1 --set full \
+	--launch-skip 0 --launch-count 1 --set full \
 	-o "$OUT/${OP}_custom_s$STAGE" --force-overwrite \
 	"$PY" bench.py "$OP" custom "${shape_args[@]}" "${k_args[@]}"
 

@@ -7,9 +7,9 @@
 #define KERNEL_HEIGHT 3
 #define KERNEL_RADIUS (KERNEL_WIDTH / 2)
 #define KERNEL_MARGIN 2 * KERNEL_RADIUS
-#define BLOCK_X 16
-#define BLOCK_Y 16
-#define ROWS_PER_THREAD 5 // rows per thread for register memory kernel
+#define BLOCK_X 32
+#define BLOCK_Y 8
+#define ROWS_PER_THREAD 3 // rows per thread for register memory kernel
 
 __global__ void conv2d_kernel_v1(
 	const float *const input,
@@ -167,7 +167,7 @@ torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 
 	const int grid_x = std::ceil(static_cast<double>(W_out) / BLOCK_X);
 	const int grid_y =
-		std::ceil(static_cast<double>(H_out) / BLOCK_Y * ROWS_PER_THREAD);
+		std::ceil(static_cast<double>(H_out) / (BLOCK_Y * ROWS_PER_THREAD));
 	const int grid_z = N * C_out;
 	conv2d_kernel<<<
 		dim3(grid_x, grid_y, grid_z),
