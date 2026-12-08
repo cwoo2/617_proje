@@ -10,6 +10,8 @@ profiles match training:
 
     python bench.py maxpool torch
     python bench.py maxpool custom --stage 2
+    python bench.py maxpool custom --legacy          # original kernel, for A/B
+    python bench.py maxpool custom --backward        # and torch, same shape
     python bench.py conv torch --stage 3
     python bench.py conv custom --shape 8,3,96,96,32   # N,Cin,H,W,Cout
     python bench.py relu custom --backward --stage 2
@@ -54,7 +56,11 @@ def build(op, stage, shape, k, backward=False):
         n, c, h, w = shape
         out = (h - k) // k + 1
         label = f"{n}x{c}x{h}x{w} -> {out}x{out}"
-        return (torch.randn(n, c, h, w, device="cuda"),), label
+        x = torch.randn(n, c, h, w, device="cuda")
+        if backward:
+            # indices are built in main(), where the impl is known
+            return (x, torch.randn(n, c, out, out, device="cuda")), label + " backward"
+        return (x,), label
 
     if op == "relu":
         x = torch.randn(*shape, device="cuda")
@@ -88,6 +94,11 @@ def main():
         action="store_true",
         help="time the backward kernel instead of the forward one",
     )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="maxpool forward: time the original kernel instead of the current one",
+    )
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=50)
     args = parser.parse_args()
@@ -95,36 +106,56 @@ def main():
     k = args.kernel_size or (2 if args.op == "maxpool" else 3)
     if args.op == "conv" and k != 3:
         raise SystemExit("the custom conv is a fixed 3x3 kernel")
-    if args.backward and args.op != "relu":
-        raise SystemExit("only relu has a backward benchmark so far")
+    if args.backward and args.op == "conv":
+        raise SystemExit("conv has no backward benchmark yet")
+    if args.legacy and (args.op != "maxpool" or args.backward):
+        raise SystemExit("--legacy only applies to the maxpool forward benchmark")
 
     tensors, label = build(args.op, args.stage, args.shape, k, args.backward)
-    if args.impl == "torch":
-        if args.op == "maxpool":
-            fwd = F.max_pool2d
-        elif args.op == "conv":
-            fwd = F.conv2d
-        elif args.backward:
-            fwd = lambda g, y: torch.ops.aten.threshold_backward(g, y, 0.0)
+    if args.op == "maxpool" and args.backward:
+        x, g = tensors
+        if args.impl == "torch":
+            # indices are shared by the whole timed loop; this measures the
+            # scatter kernel, not the argmax
+            idx = F.max_pool2d(x, k, k, return_indices=True)[1]
+            fwd = lambda g_, i_: torch.ops.aten.max_pool2d_with_indices_backward(
+                g_, x, [k, k], [k, k], [0, 0], [1, 1], False, i_
+            )
         else:
-            fwd = F.relu
+            from my_cnn_ext import my_cnn
+
+            idx = my_cnn.my_maxpool_with_indices(x, k, -1)[1]
+            fwd = lambda g_, i_: my_cnn.my_maxpool_backward(
+                g_, i_, x.shape[2], x.shape[3]
+            )
+        run = lambda: fwd(g, idx)
     else:
-        # only the custom path needs the extension, so torch never pays the build
-        from my_cnn_ext import my_cnn
+        if args.impl == "torch":
+            if args.op == "maxpool":
+                fwd = F.max_pool2d
+            elif args.op == "conv":
+                fwd = F.conv2d
+            elif args.backward:
+                fwd = lambda g, y: torch.ops.aten.threshold_backward(g, y, 0.0)
+            else:
+                fwd = F.relu
+        else:
+            # only the custom path needs the extension, so torch never pays the build
+            from my_cnn_ext import my_cnn
+
+            if args.op == "maxpool":
+                fwd = my_cnn.my_maxpool_v1 if args.legacy else my_cnn.my_maxpool
+            elif args.op == "conv":
+                fwd = my_cnn.my_convolution
+            elif args.backward:
+                fwd = my_cnn.my_relu_backward
+            else:
+                fwd = my_cnn.my_relu
 
         if args.op == "maxpool":
-            fwd = my_cnn.my_maxpool
-        elif args.op == "conv":
-            fwd = my_cnn.my_convolution
-        elif args.backward:
-            fwd = my_cnn.my_relu_backward
+            run = lambda: fwd(tensors[0], k)
         else:
-            fwd = my_cnn.my_relu
-
-    if args.op == "maxpool":
-        run = lambda: fwd(tensors[0], k)
-    else:
-        run = lambda: fwd(*tensors)
+            run = lambda: fwd(*tensors)
 
     for i in range(args.warmup):
         print(f"Warmup run {i}")
