@@ -12,6 +12,9 @@ profiles match training:
     python bench.py maxpool custom --stage 2
     python bench.py conv torch --stage 3
     python bench.py conv custom --shape 8,3,96,96,32   # N,Cin,H,W,Cout
+    python bench.py relu custom --backward --stage 2
+
+    relu stages are the shapes relu sees in the CNN (after each conv+bn).
 """
 
 import argparse
@@ -29,11 +32,21 @@ CONV_STAGES = {
     2: (64, 32, 47, 47, 64),
     3: (64, 64, 22, 22, 128),
 }
+RELU_STAGES = {
+    1: (64, 32, 94, 94),
+    2: (64, 64, 45, 45),
+    3: (64, 128, 20, 20),
+}
 
 
-def build(op, stage, shape, k):
+def build(op, stage, shape, k, backward=False):
     if shape is None:
-        shape = POOL_STAGES[stage] if op == "maxpool" else CONV_STAGES[stage]
+        if op == "maxpool":
+            shape = POOL_STAGES[stage]
+        elif op == "conv":
+            shape = CONV_STAGES[stage]
+        else:
+            shape = RELU_STAGES[stage]
     else:
         shape = [int(v) for v in shape.split(",")]
 
@@ -42,6 +55,14 @@ def build(op, stage, shape, k):
         out = (h - k) // k + 1
         label = f"{n}x{c}x{h}x{w} -> {out}x{out}"
         return (torch.randn(n, c, h, w, device="cuda"),), label
+
+    if op == "relu":
+        x = torch.randn(*shape, device="cuda")
+        label = "x".join(str(v) for v in shape)
+        if backward:
+            # torch's aten op takes (grad_output, forward output, threshold)
+            return (torch.randn_like(x), torch.relu(x)), label + " backward"
+        return (x,), label
 
     n, c, h, w, cout = shape
     out = h - k + 1
@@ -53,15 +74,20 @@ def build(op, stage, shape, k):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("op", choices=["maxpool", "conv"])
+    parser.add_argument("op", choices=["maxpool", "conv", "relu"])
     parser.add_argument("impl", choices=["torch", "custom"])
     parser.add_argument("--stage", type=int, default=1, choices=POOL_STAGES)
     parser.add_argument(
         "--shape",
         default=None,
-        help="maxpool: N,C,H,W   conv: N,Cin,H,W,Cout",
+        help="maxpool/relu: N,C,H,W   conv: N,Cin,H,W,Cout",
     )
     parser.add_argument("--kernel-size", type=int, default=None)
+    parser.add_argument(
+        "--backward",
+        action="store_true",
+        help="time the backward kernel instead of the forward one",
+    )
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=50)
     args = parser.parse_args()
@@ -69,15 +95,31 @@ def main():
     k = args.kernel_size or (2 if args.op == "maxpool" else 3)
     if args.op == "conv" and k != 3:
         raise SystemExit("the custom conv is a fixed 3x3 kernel")
+    if args.backward and args.op != "relu":
+        raise SystemExit("only relu has a backward benchmark so far")
 
-    tensors, label = build(args.op, args.stage, args.shape, k)
+    tensors, label = build(args.op, args.stage, args.shape, k, args.backward)
     if args.impl == "torch":
-        fwd = F.max_pool2d if args.op == "maxpool" else F.conv2d
+        if args.op == "maxpool":
+            fwd = F.max_pool2d
+        elif args.op == "conv":
+            fwd = F.conv2d
+        elif args.backward:
+            fwd = lambda g, y: torch.ops.aten.threshold_backward(g, y, 0.0)
+        else:
+            fwd = F.relu
     else:
         # only the custom path needs the extension, so torch never pays the build
         from my_cnn_ext import my_cnn
 
-        fwd = my_cnn.my_maxpool if args.op == "maxpool" else my_cnn.my_convolution
+        if args.op == "maxpool":
+            fwd = my_cnn.my_maxpool
+        elif args.op == "conv":
+            fwd = my_cnn.my_convolution
+        elif args.backward:
+            fwd = my_cnn.my_relu_backward
+        else:
+            fwd = my_cnn.my_relu
 
     if args.op == "maxpool":
         run = lambda: fwd(tensors[0], k)
@@ -97,7 +139,13 @@ def main():
         run()
     end.record()
     torch.cuda.synchronize()
-    print(f"{args.impl} {args.op} {label}: {start.elapsed_time(end) / args.iters * 1000:.1f} us/iter")
+    us = start.elapsed_time(end) / args.iters * 1000
+    line = f"{args.impl} {args.op} {label}: {us:.1f} us/iter"
+    if args.op == "relu":
+        # pure bandwidth kernel: fwd reads x writes y, bwd reads g and y writes dx
+        elements = (3 if args.backward else 2) * tensors[-1].numel() * 4
+        line += f" ({elements / 1e9 / (us * 1e-6):.0f} GB/s)"
+    print(line)
 
 
 if __name__ == "__main__":

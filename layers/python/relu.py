@@ -8,13 +8,15 @@ class ReluFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
         x = x.contiguous()
-        ctx.save_for_backward(x)
-        return my_cnn.my_relu(x)
+        out = my_cnn.my_relu(x)
+        # the output carries the same >0 mask as the input
+        ctx.save_for_backward(out)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        (x,) = ctx.saved_tensors
-        return grad_output * (x > 0)
+        (out,) = ctx.saved_tensors
+        return my_cnn.my_relu_backward(grad_output.contiguous(), out)
 
 
 class CustomReLU(nn.Module):

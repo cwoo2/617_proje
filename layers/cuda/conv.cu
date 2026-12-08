@@ -165,7 +165,7 @@ torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 	const int W_out = W - (KERNEL_WIDTH - 1);
 
 	torch::Tensor output =
-		torch::zeros({N, C_out, H_out, W_out}, input.options());
+		torch::empty({N, C_out, H_out, W_out}, input.options());
 
 	const int grid_x = std::ceil(static_cast<double>(W_out) / BLOCK_X);
 	const int grid_y =
