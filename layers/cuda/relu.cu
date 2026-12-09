@@ -1,8 +1,10 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <cstdint>
 #include <torch/extension.h>
 
-__global__ void relu_kernel(
+// Kept for A/B benchmarking: one scalar element per thread.
+__global__ void relu_kernel_v1(
 	const float *__restrict__ x,
 	float *__restrict__ y,
 	const int64_t n)
@@ -14,7 +16,7 @@ __global__ void relu_kernel(
 	}
 }
 
-__global__ void relu_backward_kernel(
+__global__ void relu_backward_kernel_v1(
 	const float *__restrict__ grad_output,
 	const float *__restrict__ output,
 	float *__restrict__ grad_input,
@@ -28,7 +30,70 @@ __global__ void relu_backward_kernel(
 	}
 }
 
-torch::Tensor my_relu(torch::Tensor input)
+// float4 per thread: 4x fewer memory instructions, same bytes moved. The last
+// thread whose four elements cross n falls back to a scalar tail.
+__global__ void relu_kernel(
+	const float *__restrict__ x,
+	float *__restrict__ y,
+	const int64_t n)
+{
+	const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+	const int64_t start = i * 4;
+	if (start + 4 <= n)
+	{
+		const float4 xx = reinterpret_cast<const float4 *>(x)[i];
+		float4 yy;
+		yy.x = xx.x > 0.0f ? xx.x : 0.0f;
+		yy.y = xx.y > 0.0f ? xx.y : 0.0f;
+		yy.z = xx.z > 0.0f ? xx.z : 0.0f;
+		yy.w = xx.w > 0.0f ? xx.w : 0.0f;
+		reinterpret_cast<float4 *>(y)[i] = yy;
+	}
+	else if (start < n)
+	{
+		for (int64_t j = start; j < n; ++j)
+		{
+			y[j] = x[j] > 0.0f ? x[j] : 0.0f;
+		}
+	}
+}
+
+__global__ void relu_backward_kernel(
+	const float *__restrict__ grad_output,
+	const float *__restrict__ output,
+	float *__restrict__ grad_input,
+	const int64_t n)
+{
+	const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+	const int64_t start = i * 4;
+	if (start + 4 <= n)
+	{
+		const float4 g = reinterpret_cast<const float4 *>(grad_output)[i];
+		const float4 y = reinterpret_cast<const float4 *>(output)[i];
+		float4 dx;
+		dx.x = y.x > 0.0f ? g.x : 0.0f;
+		dx.y = y.y > 0.0f ? g.y : 0.0f;
+		dx.z = y.z > 0.0f ? g.z : 0.0f;
+		dx.w = y.w > 0.0f ? g.w : 0.0f;
+		reinterpret_cast<float4 *>(grad_input)[i] = dx;
+	}
+	else if (start < n)
+	{
+		for (int64_t j = start; j < n; ++j)
+		{
+			grad_input[j] = output[j] > 0.0f ? grad_output[j] : 0.0f;
+		}
+	}
+}
+
+// float4 loads need 16-byte alignment. Contiguous views can start at an odd
+// float offset, so fall back to the scalar kernel rather than crash.
+static bool aligned16(const float *p)
+{
+	return reinterpret_cast<uintptr_t>(p) % 16 == 0;
+}
+
+static torch::Tensor relu_forward(torch::Tensor input, const bool legacy)
 {
 	TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
 	TORCH_CHECK(
@@ -45,18 +110,37 @@ torch::Tensor my_relu(torch::Tensor input)
 	}
 
 	const int threads = 256;
-	const int64_t blocks = (n + threads - 1) / threads;
-	relu_kernel<<<
-		static_cast<unsigned int>(blocks),
-		threads,
-		0,
-		at::cuda::getCurrentCUDAStream()>>>(
-		input.data_ptr<float>(), output.data_ptr<float>(), n);
+	const bool vec =
+		!legacy && aligned16(input.data_ptr<float>()) &&
+		aligned16(output.data_ptr<float>());
+	const int64_t elems = vec ? (n + 3) / 4 : n;
+	const int64_t blocks = (elems + threads - 1) / threads;
+	if (vec)
+	{
+		relu_kernel<<<
+			static_cast<unsigned int>(blocks),
+			threads,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			input.data_ptr<float>(), output.data_ptr<float>(), n);
+	}
+	else
+	{
+		relu_kernel_v1<<<
+			static_cast<unsigned int>(blocks),
+			threads,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			input.data_ptr<float>(), output.data_ptr<float>(), n);
+	}
 	C10_CUDA_KERNEL_LAUNCH_CHECK();
 	return output;
 }
 
-torch::Tensor my_relu_backward(torch::Tensor grad_output, torch::Tensor output)
+static torch::Tensor relu_backward(
+	torch::Tensor grad_output,
+	torch::Tensor output,
+	const bool legacy)
 {
 	TORCH_CHECK(
 		grad_output.is_cuda() && output.is_cuda(),
@@ -81,16 +165,58 @@ torch::Tensor my_relu_backward(torch::Tensor grad_output, torch::Tensor output)
 	}
 
 	const int threads = 256;
-	const int64_t blocks = (n + threads - 1) / threads;
-	relu_backward_kernel<<<
-		static_cast<unsigned int>(blocks),
-		threads,
-		0,
-		at::cuda::getCurrentCUDAStream()>>>(
-		grad_output.data_ptr<float>(),
-		output.data_ptr<float>(),
-		grad_input.data_ptr<float>(),
-		n);
+	const bool vec =
+		!legacy && aligned16(grad_output.data_ptr<float>()) &&
+		aligned16(output.data_ptr<float>()) &&
+		aligned16(grad_input.data_ptr<float>());
+	const int64_t elems = vec ? (n + 3) / 4 : n;
+	const int64_t blocks = (elems + threads - 1) / threads;
+	if (vec)
+	{
+		relu_backward_kernel<<<
+			static_cast<unsigned int>(blocks),
+			threads,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			grad_output.data_ptr<float>(),
+			output.data_ptr<float>(),
+			grad_input.data_ptr<float>(),
+			n);
+	}
+	else
+	{
+		relu_backward_kernel_v1<<<
+			static_cast<unsigned int>(blocks),
+			threads,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			grad_output.data_ptr<float>(),
+			output.data_ptr<float>(),
+			grad_input.data_ptr<float>(),
+			n);
+	}
 	C10_CUDA_KERNEL_LAUNCH_CHECK();
 	return grad_input;
+}
+
+torch::Tensor my_relu(torch::Tensor input)
+{
+	return relu_forward(input, false);
+}
+
+torch::Tensor my_relu_v1(torch::Tensor input)
+{
+	return relu_forward(input, true);
+}
+
+torch::Tensor my_relu_backward(torch::Tensor grad_output, torch::Tensor output)
+{
+	return relu_backward(grad_output, output, false);
+}
+
+torch::Tensor my_relu_backward_v1(
+	torch::Tensor grad_output,
+	torch::Tensor output)
+{
+	return relu_backward(grad_output, output, true);
 }

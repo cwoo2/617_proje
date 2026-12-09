@@ -135,6 +135,124 @@ __global__ void conv2d_kernel(
 	}
 }
 
+__global__ void conv2d_wgrad_kernel_v1(
+	const float *const __restrict__ grad_output,
+	const float *const __restrict__ input,
+	float *grad_weight,
+	const int N,
+	const int C_in,
+	const int C_out,
+	const int H,
+	const int W,
+	const int H_out,
+	const int W_out)
+{
+	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+	const int total = C_out * C_in * KERNEL_WIDTH * KERNEL_HEIGHT;
+	if (idx >= total)
+	{
+		return;
+	}
+
+	const int q = idx % KERNEL_WIDTH;
+	const int p = (idx / KERNEL_WIDTH) % KERNEL_HEIGHT;
+	const int tmp = idx / (KERNEL_WIDTH * KERNEL_HEIGHT);
+	const int ci = tmp % C_in;
+	const int co = tmp / C_in;
+
+	float acc = 0.0f;
+	for (int n = 0; n < N; ++n)
+	{
+		const float *dy = grad_output + (n * C_out + co) * H_out * W_out;
+		const float *x = input + (n * C_in + ci) * H * W;
+		for (int oy = 0; oy < H_out; ++oy)
+		{
+			const float *dy_row = dy + oy * W_out;
+			const float *x_row = x + (oy + p) * W + q;
+			for (int ox = 0; ox < W_out; ++ox)
+			{
+				acc += dy_row[ox] * x_row[ox];
+			}
+		}
+	}
+	grad_weight[idx] = acc;
+}
+
+__global__ void conv2d_wgrad_kernel(
+	const float *const __restrict__ grad_output,
+	const float *const __restrict__ input,
+	float *grad_weight,
+	const int N,
+	const int C_in,
+	const int C_out,
+	const int H,
+	const int W,
+	const int H_out,
+	const int W_out)
+{
+	const int co = blockIdx.x / C_in;
+	const int ci = blockIdx.x % C_in;
+	const int tid = threadIdx.x;
+
+	const int HW_out = H_out * W_out;
+	const int total = N * HW_out;
+
+	int n = tid / HW_out;
+	const int s0 = tid - n * HW_out;
+	int oy = s0 / W_out;
+	int ox = s0 - oy * W_out;
+
+	float acc[KERNEL_WIDTH * KERNEL_HEIGHT] = {};
+	for (int idx = tid; idx < total; idx += blockDim.x)
+	{
+		const float g =
+			grad_output[((n * C_out + co) * H_out + oy) * W_out + ox];
+		const float *x = input + ((n * C_in + ci) * H + oy) * W + ox;
+#pragma unroll
+		for (int p = 0; p < KERNEL_HEIGHT; ++p)
+		{
+#pragma unroll
+			for (int q = 0; q < KERNEL_WIDTH; ++q)
+			{
+				acc[p * KERNEL_WIDTH + q] += g * x[p * W + q];
+			}
+		}
+
+		ox += blockDim.x;
+		while (ox >= W_out)
+		{
+			ox -= W_out;
+			if (++oy == H_out)
+			{
+				oy = 0;
+				++n;
+			}
+		}
+	}
+
+	__shared__ float smem[256];
+	float *out = grad_weight + (co * C_in + ci) * KERNEL_WIDTH * KERNEL_HEIGHT;
+#pragma unroll
+	for (int t = 0; t < KERNEL_WIDTH * KERNEL_HEIGHT; ++t)
+	{
+		smem[tid] = acc[t];
+		__syncthreads();
+		for (int offset = blockDim.x / 2; offset > 0; offset /= 2)
+		{
+			if (tid < offset)
+			{
+				smem[tid] += smem[tid + offset];
+			}
+			__syncthreads();
+		}
+		if (tid == 0)
+		{
+			out[t] = smem[0];
+		}
+		__syncthreads();
+	}
+}
+
 torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 {
 	// input is  N, C, H, W
@@ -185,4 +303,101 @@ torch::Tensor my_convolution(torch::Tensor input, torch::Tensor weight)
 		C_out);
 	C10_CUDA_KERNEL_LAUNCH_CHECK();
 	return output;
+}
+
+static torch::Tensor conv_wgrad(
+	torch::Tensor grad_output,
+	torch::Tensor input,
+	const bool legacy)
+{
+	TORCH_CHECK(
+		grad_output.is_cuda() && input.is_cuda(),
+		"all tensors must be CUDA tensors");
+	TORCH_CHECK(
+		grad_output.scalar_type() == torch::kFloat32 &&
+			input.scalar_type() == torch::kFloat32,
+		"only float32 is supported");
+	TORCH_CHECK(
+		grad_output.dim() == 4 && input.dim() == 4,
+		"expected 4D grad_output and input");
+	TORCH_CHECK(
+		grad_output.is_contiguous() && input.is_contiguous(),
+		"tensors must be contiguous");
+	TORCH_CHECK(grad_output.size(0) == input.size(0), "batch size mismatch");
+
+	const int N = input.size(0);
+	const int C_in = input.size(1);
+	const int H = input.size(2);
+	const int W = input.size(3);
+	const int C_out = grad_output.size(1);
+	const int H_out = grad_output.size(2);
+	const int W_out = grad_output.size(3);
+	TORCH_CHECK(
+		H_out == H - (KERNEL_HEIGHT - 1) && W_out == W - (KERNEL_WIDTH - 1),
+		"grad_output spatial size must be input spatial size minus 2");
+
+	torch::Tensor grad_weight = torch::empty(
+		{C_out, C_in, KERNEL_HEIGHT, KERNEL_WIDTH},
+		input.options());
+	if (grad_weight.numel() == 0)
+	{
+		return grad_weight;
+	}
+	if (N == 0 || H_out == 0 || W_out == 0)
+	{
+		grad_weight.zero_();
+		return grad_weight;
+	}
+
+	if (legacy)
+	{
+		const int total = C_out * C_in * KERNEL_WIDTH * KERNEL_HEIGHT;
+		const int blocks = (total + 255) / 256;
+		conv2d_wgrad_kernel_v1<<<
+			blocks,
+			256,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			grad_output.data_ptr<float>(),
+			input.data_ptr<float>(),
+			grad_weight.data_ptr<float>(),
+			N,
+			C_in,
+			C_out,
+			H,
+			W,
+			H_out,
+			W_out);
+	}
+	else
+	{
+		// one block per (co, ci)
+		conv2d_wgrad_kernel<<<
+			C_out * C_in,
+			256,
+			0,
+			at::cuda::getCurrentCUDAStream()>>>(
+			grad_output.data_ptr<float>(),
+			input.data_ptr<float>(),
+			grad_weight.data_ptr<float>(),
+			N,
+			C_in,
+			C_out,
+			H,
+			W,
+			H_out,
+			W_out);
+	}
+	C10_CUDA_KERNEL_LAUNCH_CHECK();
+	return grad_weight;
+}
+
+torch::Tensor my_conv_wgrad(torch::Tensor grad_output, torch::Tensor input)
+{
+	return conv_wgrad(grad_output, input, false);
+}
+
+torch::Tensor my_conv_wgrad_v1(torch::Tensor grad_output, torch::Tensor input)
+{
+	return conv_wgrad(grad_output, input, true);
 }

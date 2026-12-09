@@ -21,7 +21,7 @@ class Conv3x3Function(torch.autograd.Function):
         x, weight = ctx.saved_tensors
         grad_output = grad_output.contiguous()
         grad_input = torch.nn.grad.conv2d_input(x.shape, weight, grad_output)
-        grad_weight = torch.nn.grad.conv2d_weight(x, weight.shape, grad_output)
+        grad_weight = my_cnn.my_conv_wgrad(grad_output, x)
         return grad_input, grad_weight
 
 
