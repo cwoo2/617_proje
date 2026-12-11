@@ -10,7 +10,6 @@ profiles match training:
 
     python bench.py maxpool torch
     python bench.py maxpool custom --stage 2
-    python bench.py maxpool custom --legacy          # original kernel, for A/B
     python bench.py maxpool custom --backward        # and torch, same shape
     python bench.py conv torch --stage 3
     python bench.py conv custom --shape 8,3,96,96,32   # N,Cin,H,W,Cout
@@ -69,13 +68,11 @@ def make_run(op, impl, stage, shape, k, backward, legacy):
                     g, x, [k, k], [k, k], [0, 0], [1, 1], False, idx
                 )
             else:
-                idx = my_cnn.my_maxpool_with_indices(x, k, -1)[1]
-                run = lambda: my_cnn.my_maxpool_backward(g, idx, h, w)
+                run = lambda: my_cnn.my_maxpool_backward(g, x, k, k)
             return run, label + " backward", 0
         if impl == "torch":
             return lambda: F.max_pool2d(x, k), label, 0
-        fwd = my_cnn.my_maxpool_v1 if legacy else my_cnn.my_maxpool
-        return lambda: fwd(x, k), label, 0
+        return lambda: my_cnn.my_maxpool(x, k), label, 0
 
     if op == "relu":
         x = torch.randn(*shape, device="cuda")
@@ -142,10 +139,7 @@ def main():
     k = args.kernel_size or (2 if args.op == "maxpool" else 3)
     if args.op == "conv" and k != 3:
         raise SystemExit("the custom conv is a fixed 3x3 kernel")
-    if args.legacy and (
-        (args.op == "conv" and not args.backward)
-        or (args.op == "maxpool" and args.backward)
-    ):
+    if args.legacy and args.op == "conv" and not args.backward:
         raise SystemExit("no legacy kernel for that op")
 
     run, label, numel = make_run(

@@ -8,21 +8,24 @@ class MaxPool2dFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, kernel_size, stride):
         x = x.contiguous()
-        # -1 tells the kernel to use stride = kernel_size
-        out, indices = my_cnn.my_maxpool_with_indices(
-            x, kernel_size, -1 if stride is None else stride
-        )
-        ctx.save_for_backward(indices)
-        ctx.input_hw = x.shape[-2:]
+        # stride=None means stride = kernel_size
+        stride = kernel_size if stride is None else stride
+        out = my_cnn.my_maxpool(x, kernel_size, stride)
+        ctx.save_for_backward(x)
+        ctx.kernel_size = kernel_size
+        ctx.stride = stride
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        (indices,) = ctx.saved_tensors
-        H, W = ctx.input_hw
-        return my_cnn.my_maxpool_backward(
-            grad_output.contiguous(), indices, H, W
-        ), None, None
+        (x,) = ctx.saved_tensors
+        return (
+            my_cnn.my_maxpool_backward(
+                grad_output.contiguous(), x, ctx.kernel_size, ctx.stride
+            ),
+            None,
+            None,
+        )
 
 
 class CustomMaxPool2d(nn.Module):

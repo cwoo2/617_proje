@@ -13,19 +13,11 @@ torch::Tensor my_maxpool(
 	torch::Tensor input,
 	const int kernel_size,
 	int stride);
-torch::Tensor my_maxpool_v1(
-	torch::Tensor input,
-	const int kernel_size,
-	int stride);
-std::tuple<torch::Tensor, torch::Tensor> my_maxpool_with_indices(
-	torch::Tensor input,
-	const int kernel_size,
-	int stride);
 torch::Tensor my_maxpool_backward(
 	torch::Tensor grad_output,
-	torch::Tensor indices,
-	const int H,
-	const int W);
+	torch::Tensor input,
+	const int kernel_size,
+	int stride);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
@@ -57,25 +49,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 		py::arg("kernel_size"),
 		py::arg("stride") = -1);
 	m.def(
-		"my_maxpool_v1",
-		&my_maxpool_v1,
-		"MaxPool2d, original kernel (benchmark only)",
-		py::arg("input"),
-		py::arg("kernel_size"),
-		py::arg("stride") = -1);
-	m.def(
-		"my_maxpool_with_indices",
-		&my_maxpool_with_indices,
-		"MaxPool2d returning int32 argmax offsets",
-		py::arg("input"),
-		py::arg("kernel_size"),
-		py::arg("stride") = -1);
-	m.def(
 		"my_maxpool_backward",
 		&my_maxpool_backward,
-		"MaxPool2d backward",
+		"MaxPool2d backward (recomputes argmax from input)",
 		py::arg("grad_output"),
-		py::arg("indices"),
-		py::arg("H"),
-		py::arg("W"));
+		py::arg("input"),
+		py::arg("kernel_size"),
+		py::arg("stride") = -1);
 }
