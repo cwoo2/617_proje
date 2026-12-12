@@ -1,4 +1,6 @@
 import argparse
+import csv
+import os
 import random
 import statistics
 import time
@@ -97,6 +99,14 @@ def main():
     print(f"Train images: {len(train_set)} | Test images: {len(test_set)}")
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
+    os.makedirs("results", exist_ok=True)
+    impl_name = "custom" if args.custom else "library"
+    csv_path = f"results/{impl_name}_seed{args.seed}.csv"
+    csv_file = open(csv_path, "w", newline="")
+    writer = csv.writer(csv_file)
+    writer.writerow(["epoch", "train_loss", "train_acc", "test_acc", "seconds"])
+    csv_file.flush()
+
     epoch_times = []
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -136,7 +146,10 @@ def main():
             f"test acc {test_acc * 100:5.2f}% | "
             f"{epoch_time:6.2f}s"
         )
+        writer.writerow([epoch, train_loss, train_acc, test_acc, epoch_time])
+        csv_file.flush()
 
+    csv_file.close()
     total_time = time.perf_counter() - train_start
     print(
         f"Total training time: {total_time:.2f}s | "
@@ -152,8 +165,9 @@ def main():
             f"(n={len(epoch_times)})"
         )
 
-    torch.save(model.state_dict(), "stl10_cnn.pt")
-    print("Saved model to stl10_cnn.pt")
+    out_path = "stl10_cnn_custom.pt" if args.custom else "stl10_cnn.pt"
+    torch.save(model.state_dict(), out_path)
+    print(f"Saved model to {out_path}")
 
 
 if __name__ == "__main__":

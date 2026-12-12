@@ -17,7 +17,7 @@ python train_stl10.py                 # PyTorch layers (default)
 python train_stl10.py --custom        # custom CUDA kernels
 ```
 
-The custom model uses this project's CUDA kernels and requires a CUDA-capable GPU and CUDA toolkit. The default model runs on CUDA when available, otherwise on CPU. The model weights are saved to `stl10_cnn.pt` in the current directory.
+The custom model uses this project's CUDA kernels and requires a CUDA-capable GPU and CUDA toolkit. The default model runs on CUDA when available, otherwise on CPU. The model weights are saved to `stl10_cnn.pt` in the current directory (`stl10_cnn_custom.pt` with `--custom`).
 
 Available options:
 
