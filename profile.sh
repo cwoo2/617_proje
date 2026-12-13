@@ -128,7 +128,7 @@ else
 fi
 
 # Optional: nsys currently hangs here at its own "--start-agent" step, so it is
-# opt-in. See PROFILING.md. The ncu reports above are the useful part.
+# opt-in. The ncu reports above are the useful part.
 if [ "${WITH_NSYS:-0}" = "1" ] && [ "$run_custom" = 1 ]; then
 	"$NSYS" profile -t cuda --stats=true -o "$OUT/${OP}_nsys$bw_suffix" --force-overwrite=true \
 		"$PY" bench.py "$OP" custom "${shape_args[@]}" "${k_args[@]}" "${bw_args[@]}" \
