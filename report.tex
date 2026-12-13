@@ -1,0 +1,421 @@
+\documentclass[twoside,11pt]{article}
+
+\usepackage{jmlr2e}
+\usepackage{amsmath}
+
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{lastpage}
+\usepackage{float}
+
+\jmlrheading{Final Project}{2026}{1-\pageref{LastPage}}{12/12}{12/12}{21-0000}{Christian Woo}
+
+\firstpageno{1}
+
+\begin{document}
+
+\title{Final Project: A CNN from Scratch in CUDA}
+
+\author{\name Christian Woo \email cwoo9@jh.edu \\
+       \addr Johns Hopkins University}
+
+\editor{N/A}
+
+\maketitle
+
+\begin{abstract}%   <- trailing '%' for backward compatibility of .sty file
+\noindent
+We implement the computationally heavy layers of a convolutional neural
+network from scratch in CUDA and compare them, operation by operation,
+against PyTorch's CUDA implementations on STL-10. We propose two
+hypotheses. H1: the custom implementation reaches comparable test accuracy
+to the PyTorch reference. H2: the custom implementation is slower, because
+the library authors' greater expertise should show in the form of faster
+runtime performance. On H1, both models
+train almost identically over 200 epochs (peak test accuracy 72.5\%
+custom vs.\ 72.7\% PyTorch; final 67.6\% vs.\ 68.8\%). On H2, the disparity is
+real but localized: end-to-end epochs take $5.55 \pm 0.19$\,s custom vs.\
+$3.61 \pm 0.20$\,s PyTorch, yet ReLU matches PyTorch exactly and max-pooling
+backward beats it ($859$ vs.\ $1{,}330$\,\textmu s on one benchmarking run), all at the same
+$\sim$90\% DRAM ceiling. Only convolution trails PyTorch
+(forward $562$ vs.\ $\sim$402\,\textmu s per call; weight gradient calculation
+$2{,}043$ vs.\ $1{,}471$\,\textmu s per iteration), where PyTorch's
+implicit-GEMM algorithm is the primary advantage.
+\end{abstract}
+
+\section{Problem Statement and Hypotheses}
+\label{sec:problem}
+
+The task is image classification on STL-10: 5,000 training and 8,000 test
+images of size $96 \times 96 \times 3$ in 10 classes. The reference network
+is a small CNN with three convolutional stages (3$\times$3 kernels, no
+bias, no padding), each followed by batch normalization, ReLU, and
+$2 \times 2$ max-pooling with stride 2, then global average pooling and a
+linear layer. Spatial sizes shrink $96 \to 94 \to 47 \to 45 \to 22 \to
+20 \to 10$ across the stages, with channel counts $3 \to 32 \to 64 \to 128$.
+Batch size is 64 throughout.
+
+We reimplement convolution (forward and weight gradient), ReLU (forward
+and backward), and max-pooling (forward and backward) in CUDA. Everything else
+(convolution data gradient, batch normalization, average pooling, linear
+layer, loss, optimizer, data loading) remains PyTorch. We propose two
+hypotheses:
+
+\begin{enumerate}
+
+\item \textbf{H1}: The custom implementation reaches comparable test
+  accuracy to the reference. Kernels that are numerically correct should
+  train identically, so any large difference would indicate a correctness bug
+  rather than an expected optimization gap.
+
+  \emph{Test:} Train both models for 200 epochs under identical settings
+  (seed, augmentation, optimizer) and compare test-accuracy curves, final
+  and peak accuracy.
+
+\item \textbf{H2}: The custom implementation is slower than the reference,
+  because the PyTorch authors' greater expertise should produce
+  faster kernels.
+
+  \emph{Test:} Time each custom operation and its PyTorch equivalent at
+  the real stage-1 shapes, profile both with Nsight Compute to identify
+  the bottleneck unit, and compare end-to-end epoch times.
+\end{enumerate}
+
+
+\subsection{Datasets Used}
+\label{sec:data}
+
+Only the labeled STL-10 splits are used. Training images are augmented
+with random cropping (96$\times$96 after padding by 8) and horizontal
+flipping; all images are normalized with mean and standard deviation 0.5.
+
+\section{Background}
+\label{sec:background}
+
+\subsection{Convolution}
+\label{sec:bg-conv}
+
+Notation: $n$ is the batch index, $c_i$ and $c_o$ are the input and output
+channel indices, $i$ and $j$ are output row and column coordinates, and
+$p$ and $q$ are offsets within the $3 \times 3$ kernel; $x$, $w$, and $y$
+denote the input, weight, and output tensors. With $3 \times 3$ kernels,
+stride 1, no padding and no bias, the forward pass is the
+cross-correlation used throughout deep learning (as opposed to
+mathematical convolution, in which the kernel is flipped):
+\begin{equation*}
+  y[n, c_o, i, j] = \sum_{c_i, p, q} x[n, c_i, i+p, j+q]\; w[c_o, c_i, p, q],
+\end{equation*}
+so each output is a weighted sum of one input patch across all input
+channels, and the spatial size shrinks by 2 in each dimension. For the
+weight gradient, each kernel element was used at every output position, so
+its gradient is the cross-correlation between the upstream gradient $g$ and the input:
+\begin{equation*}
+  \frac{\partial L}{\partial w[c_o, c_i, p, q]}
+  = \sum_{n, i, j} g[n, c_o, i, j]\; x[n, c_i, i+p, j+q].
+\end{equation*}
+
+\subsection{ReLU}
+\label{sec:bg-relu}
+
+ReLU acts elementwise, $f(x) = \max(0, x)$, passing positive values
+unchanged and replacing the rest with zero.
+
+\subsection{Max-pooling}
+\label{sec:bg-maxpool}
+
+Forward pooling replaces each $k \times k$ window, taken at stride $s$,
+by its maximum, $y[n, c, i, j] = \max_{p,q} x[n, c, si+p, sj+q]$; here
+$k = s = 2$, so windows tile the input without overlapping. The backward pass
+routes the entire upstream gradient to the position that attained the maximum
+(i.e. the argmax) and zero to every other position. 
+
+\section{Experimental Design}
+\label{sec:design}
+
+\subsection{Correctness}
+\label{sec:correctness}
+
+Every custom operation is checked against its PyTorch equivalent on
+random tensors before any timing: forward and backward for convolution
+weight gradient, ReLU, and max-pooling. Max-pooling additionally covers
+odd spatial sizes and overlapping windows (stride $<$ kernel), which
+exercise the atomic accumulation path in backward. ReLU covers exact
+zeros, where the forward output must carry the backward mask. Checks use a
+small tolerance to account for floating point error.
+
+\subsection{Kernel timing and profiling}
+\label{sec:timing}
+
+Each operation is timed at the shapes it actually sees in training
+(batch 64), focusing on stage 1 (convolution input $64 \times 3 \times
+96 \times 96$ with 32 output channels; ReLU/max-pooling input
+$64 \times 32 \times 94 \times 94$). Plain timings use CUDA events over
+warmup plus timed iterations. Profiling uses Nsight Compute with the full
+metric set, capturing only the first warmup launch so that replay never
+distorts a timed launch.
+We use plain-timing ratios, since profiled
+durations vary with clock state between captures.
+
+\subsection{End-to-end training}
+\label{sec:training}
+
+Both models train for 200 epochs with Adam (learning rate $10^{-3}$,
+seed 0). We record train/test accuracy and loss every epoch and report
+final and peak test accuracy, plus mean epoch time excluding the first
+epoch, with its standard deviation ($n = 199$).
+
+\subsection{Assumptions and scope}
+\label{sec:assumptions}
+
+All custom kernels support float32, contiguous NCHW tensors. Convolution
+is bias-free $3 \times 3$ cross-correlation, matching the reference.
+Max-pooling ties break to the first maximal element, matching PyTorch.
+ReLU backward recovers its mask from the forward output (output $> 0$
+iff input $> 0$). Inputs are finite; as in PyTorch's pooling, NaN
+propagation is not modeled.
+
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Convolution forward}
+\label{sec:convfwd}
+
+Direct convolution: each thread block computes a tile of outputs for one
+image and output channel, with each thread producing
+\texttt{ROWS\_PER\_THREAD} output rows. Loaded input values are reused
+across those rows from registers, trading register pressure for fewer
+loads. The final configuration uses 8 rows per thread and
+$32 \times 8$ thread blocks.
+
+\subsection{Convolution weight gradient}
+\label{sec:wgrad}
+
+The weight gradient for one kernel element is a correlation between the
+upstream gradient and the input, summed over the batch and all spatial
+positions. The naive kernel assigns one thread per weight-gradient
+element, each looping over all positions. The optimized kernel assigns
+one block per (output channel, input channel) pair; threads stride over
+positions, accumulate all nine kernel positions in registers (reusing
+each loaded gradient value nine times), and finish with a shared-memory
+tree reduction.
+
+\subsection{ReLU}
+\label{sec:relu}
+
+Two forward/backward variants: a scalar kernel (one element per thread)
+and a vectorized kernel (one \texttt{float4} per thread, with a scalar
+remainder), the latter used whenever both tensors are 16-byte aligned and the
+scalar kernel otherwise. Backward keeps only the gradient where the
+forward output is positive.
+
+\subsection{Max-pooling}
+\label{sec:maxpool}
+
+In the forward kernel, each thread
+writes its running maximum back to global memory for every input element
+of its window ($k^2$ stores per output). Backward does not store the indices:
+instead it saves the input, re-scans each window to re-find the argmax, and 
+sends the upstream gradient to the argmax index with a single atomic add per output. 
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Convolution forward}
+\label{sec:res-conv}
+
+Table~\ref{tab:convfwd} shows the optimization path by end-to-end epoch
+time. The first register optimized version (8 rows/thread) got \emph{worse}
+($12.74$\,s), since occupancy collapsed. Reducing rows per thread recovered
+occupancy, and fixing an excessive grid dimension helped further.
+Returning to 8 rows once occupancy was understood gave the best result
+and reduced load/store instructions per output.
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    Version & Epoch time (s) & Bottleneck \\
+    \midrule
+    Naive direct & 8.55 & L1 cache \\
+    Shared/register, 8 rows/thread & 12.74 & Occupancy \\
+    5 rows/thread & 5.69 & Occupancy \\
+    3 rows, $32 \times 8$ blocks & 5.44 & Load/store \\
+    8 rows, $32 \times 8$ blocks (current) & 4.65 & Load/store \\
+    \bottomrule
+  \end{tabular}
+  \caption{End-to-end epoch time by convolution-forward version
+    (excluding first epoch).}
+  \label{tab:convfwd}
+\end{table}
+
+At stage 1 the current kernel runs in $562$\,\textmu s vs.\ PyTorch's
+$\sim$402\,\textmu s per call (a two-kernel implicit GEMM), $\sim$1.4$\times$
+slower. Its L1 throughput is 90.5\% and DRAM only 48.6\%: it is limited by
+load/store throughput and L1-queue stalls, not by math or main-memory
+bandwidth. PyTorch's GEMM kernel instead runs at 77.3\% DRAM throughput
+and 48\% of peak FP32 throughput.
+
+\subsection{Convolution weight gradient}
+\label{sec:res-wgrad}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrl@{}}
+    \toprule
+    Kernel & Bench (\textmu s/iter) & ncu duration & Bottleneck \\
+    \midrule
+    Naive & 28,832 & 36.9\,ms & Occupancy (4 blocks) \\
+    Block reduction (current) & 2,043 & 1.38\,ms & Load/store (L1) \\
+    PyTorch fused & 1,471 & 1.14\,ms & --- \\
+    \bottomrule
+  \end{tabular}
+  \caption{Stage-1 weight-gradient timing.}
+  \label{tab:wgrad}
+\end{table}
+
+The naive kernel launches only 4 blocks at stage 1: the weight gradient
+has just $32 \times 3 \times 3 \times 3 = 864$ elements, so one thread per
+element yields 4 blocks on a 24-SM GPU (22\% occupancy), with each
+thread summing $\sim$565{,}000 products. The block-reduction
+kernel parallelizes over positions instead (96 blocks), reaching 87\%
+occupancy and $\sim$14$\times$ the naive speed by plain timing. It remains
+load/store-bound (L1 82\%, DRAM 37\%): per position it loads one gradient
+plus nine input values for nine multiply-adds.
+
+\subsection{ReLU}
+\label{sec:res-relu}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{@{}lrl@{}}
+    \toprule
+    Kernel & Duration (\textmu s) & Bottleneck \\
+    \midrule
+    Forward scalar & 548 & DRAM \\
+    Forward vectorized & 551 & DRAM \\
+    Forward PyTorch & 557 & DRAM \\
+    Backward scalar & 814 & DRAM \\
+    Backward vectorized & 804 & DRAM \\
+    Backward PyTorch & 808 & DRAM \\
+    \bottomrule
+  \end{tabular}
+  \caption{Stage-1 ReLU durations (Nsight Compute). Both custom variants
+    and PyTorch sit at 89--92\% DRAM throughput.}
+  \label{tab:relu}
+\end{table}
+
+Vectorizing loads cuts SM issue throughput four-fold (14\% $\to$ 4\%
+forward) but changes duration by $<$1\% in both directions: scalar ReLU
+already saturates DRAM, so there is nothing left to optimize with vectorization.
+
+\subsection{Max-pooling}
+\label{sec:res-maxpool}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{@{}lrl@{}}
+    \toprule
+    Kernel & Duration (\textmu s) & Bottleneck \\
+    \midrule
+    Forward simple (current) & 441 & DRAM \\
+    Forward register accum.\ (rejected) & 438 & DRAM \\
+    Forward PyTorch & 474 & DRAM \\
+    Backward recompute (current) & 859 & DRAM \\
+    Backward PyTorch & 1,330 & Compute \\
+    \bottomrule
+  \end{tabular}
+  \caption{Stage-1 max-pooling durations (Nsight Compute).}
+  \label{tab:maxpool}
+\end{table}
+
+Forward, the simple kernel's $k^2$ global stores cost nothing measurable
+(441 vs.\ 438\,\textmu s): the extra stores hit cache, and both kernels 
+are DRAM-bound at $\sim$84\%. We therefore kept
+the simpler kernel and paid for backward with recompute instead of stored
+indices. Backward then \emph{beats} PyTorch: 859\,\textmu s at 92.1\% DRAM
+throughput versus 1,330\,\textmu s at 33.6\% DRAM and 65.5\% SM throughput.
+We suspect that re-finding a $2 \times 2$ argmax in cache is cheaper than PyTorch's
+compute-heavy index handling.
+
+\subsection{End-to-end training}
+\label{sec:res-e2e}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    Implementation & Final test acc & Peak test acc & Epoch time (mean $\pm$ sd) \\
+    \midrule
+    Custom & 67.6\% & 72.5\% (@epoch 197) & $5.55 \pm 0.19$\,s \\
+    PyTorch & 68.8\% & 72.7\% (@epoch 170) & $3.61 \pm 0.20$\,s \\
+    \bottomrule
+  \end{tabular}
+  \caption{200-epoch paired training runs (seed 0). Epoch time excludes
+    the first epoch ($n = 199$).}
+  \label{tab:e2e}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{results/learning_curves.png}
+  \caption{Learning curves over 200 epochs. The custom (dashed) and
+    PyTorch (solid) curves are nearly indistinguishable; both peak late
+    and sag slightly thereafter.}
+  \label{fig:learn}
+\end{figure}
+
+The curves in Figure~\ref{fig:learn} track each other within about a
+percentage point from the first epoch---starting at identical loss
+(1.808)---and peak within 0.2 points of each other. Custom epochs take
+1.54$\times$ longer, consistent with the per-operation gaps above:
+convolution dominates epoch time, and it is the one place we trail.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection*{H1: accuracy is comparable}
+H1 holds strongly. Final accuracies differ by 1.2 points and peaks by
+0.2, with loss curves essentially overlapping. This helps prove that the
+kernels were implemented correctly, since a correctness bug would have
+manifested as a large accuracy gap. 
+
+\subsection*{H2: performance is worse, but only in convolution}
+H2 holds end-to-end (1.54$\times$ per epoch) and in both convolution
+operations (forward $\sim$1.4$\times$, weight gradient $\sim$1.4$\times$
+by plain timing), but fails for ReLU (exact tie, both directions) and
+max-pooling (forward tie; backward a 1.55$\times$ custom \emph{win}).
+The pattern is consistent: where the operation is a pure stream of
+simple, independent work, saturating DRAM is easy and a custom
+kernel can match the library. When presented with an algorithmic
+choice (i.e. convolution as direct evaluation vs.\ implicit GEMM) the
+library's choice wins.
+
+Two rejected optimizations are worth reporting as results. Vectorizing
+ReLU and register-accumulating max-pooling both had plausible motivations
+(fewer instructions; fewer stores) but both measured as ties, because
+neither instruction issue nor store count was the limiting factor.
+
+\subsection*{Limitations}
+Training uses a single seed; accuracy conclusions are about
+curve-shape equivalence, not statistical ranking. Kernel comparisons
+emphasize stage 1, the largest tensor; smaller stages add launch-overhead
+effects we did not profile. Profiler durations vary with clock state
+between captures, so cross-kernel ratios rest on plain timings.
+
+\section{Conclusions}
+\label{sec:conclusions}
+A from-scratch CUDA CNN trains indistinguishably from PyTorch on STL-10
+accuracy (H1), and runs 1.54$\times$ slower per epoch (H2), but the
+deficit is entirely convolution. The naive weight-gradient kernel wasted
+95\% of the GPU by parallelizing over its 864 outputs; fixing the mapping
+recovered $\sim$14$\times$. ReLU and max-pooling, being bandwidth-bound,
+match or beat the library with simple kernels. The remaining gap is
+algorithmic: closing it could take shared-memory tiling and data reuse in the
+direct convolution, or a GEMM formulation.
+
+\end{document}
